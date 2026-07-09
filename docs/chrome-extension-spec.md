@@ -9,7 +9,9 @@ This document covers: goals, architecture, the full technical bypass mechanism f
 
 ## 1. Goal
 
-Users currently have to download a PDF, then separately upload it to a PDF tool to do anything beyond viewing. The extension removes that round-trip by getting the file (or the user) into Stirling's hosted web app (`stirling.com/app` or a self-hosted instance) as directly as possible, in as few clicks as possible.
+Users currently have to download a PDF, then separately upload it to a PDF tool to do anything beyond viewing. The extension removes that round-trip by getting the file (or the user) into Stirling's hosted web app (`stirling.com/app`) as directly as possible, in as few clicks as possible.
+
+Self-hosting is explicitly out of scope: the extension targets the Stirling-hosted app only. No domain configuration, no options-page host picker, no self-host support in any phase below. Revisit only if the project's direction changes.
 
 Non-goals for v1: replacing Chrome's PDF viewer outright, building any server-side component, or bundling a PDF rendering engine into the extension. The extension is a thin client that leans entirely on Stirling's existing hosted app for actual PDF work.
 
@@ -21,49 +23,20 @@ Non-goals for v1: replacing Chrome's PDF viewer outright, building any server-si
 2. **Privacy by default, convenience by opt-in.** Never auto-upload a file the user hasn't explicitly asked to send anywhere. Default behavior should require one deliberate action (click an icon/button); more aggressive automatic behavior (e.g. auto-redirecting every PDF click straight to Stirling) is a user-enabled setting, not a default.
 3. **Graceful degradation over silent failure.** Every automated step (bypassing onboarding, clicking a button, waiting for state) must have a bounded timeout and a safe fallback — worst case, the user lands on a normal Stirling page and can click through manually. Never hang, never loop forever, never leave the user stuck with no feedback.
 4. **Locale-independence where possible.** Prefer storage keys, URL params, and technical signals (e.g. an auth-token appearing in `localStorage`) over matching translated UI text. Text-matching (e.g. an `aria-label`) is an acceptable *fallback*, not a primary mechanism, since Stirling is internationalized and labels vary by locale.
-5. **Configurable target.** Never hardcode `stirling.com` as the only possible destination — support a self-hosted Stirling instance via an options page, since the underlying project is MIT-licensed and self-hosting is a first-class use case for this audience.
 
 ---
 
 ## 3. Architecture overview
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ Extension                                                    │
-│                                                               │
-│  popup.html/js        → thin launcher: list of {label, icon, │
-│                          tool-route} buttons, one shared      │
-│                          "open Stirling at this route" call   │
-│                                                               │
-│  background.js        → service worker: opens/reuses a tab   │
-│                          at the target URL; owns the file-    │
-│                          injection bridge for the cases that  │
-│                          need it (native-viewer button,       │
-│                          convert-to-PDF capture)               │
-│                                                               │
-│  content-onboarding.js→ runs on stirling.com/*, document_start│
-│                          seeds onboarding-bypass storage keys, │
-│                          waits for guest-auth token, redirects │
-│                          or clicks through as needed           │
-│                                                               │
-│  content-pdf-detect.js→ runs on *.pdf and PDF-serving pages,   │
-│                          injects the "Open in Stirling"        │
-│                          overlay button (Phase 2)               │
-│                                                               │
-│  options.html/js      → self-hosted domain config, opt-in     │
-│                          "always open PDFs in Stirling" toggle │
-└─────────────────────────────────────────────────────────────┘
-                    │
-                    ▼  (mostly: just open a URL)
-┌─────────────────────────────────────────────────────────────┐
-│ Stirling PDF web app (stirling.com/app or self-hosted)       │
-│  — owns all actual file intake (native dropzone, file input), │
-│    all tool UI, all processing. Extension does not reimplement│
-│    any of this.                                                │
-└─────────────────────────────────────────────────────────────┘
-```
+No file/module layout is prescribed here — implementation will start from an existing boilerplate, and the concrete project structure (file names, build tooling, popup/background/content-script split) should follow whatever that boilerplate establishes rather than what's laid out below. This section describes **responsibilities only**, not a directory structure.
 
-The extension owns exactly three things: **where to send the user** (URL construction), **getting past onboarding once there** (storage/query-param bypass), and **handing over bytes the extension already has that have no natural upload surface** (the injection bridge, used sparingly — see §6.5).
+The extension needs to own exactly three responsibilities, wherever they end up living in the boilerplate's structure:
+
+1. **Launching** — a UI surface (popup, most likely) offering a short list of tool shortcuts plus a generic "Upload a PDF" entry, all routed through one shared "open Stirling at this route" call. Owned by whatever runs in the extension's action/popup context.
+2. **Getting past onboarding once there** — the storage-seeding + query-param bypass from §4, run as a content script against `stirling.com/*` at `document_start`, plus the auth-token-detection step that decides whether to redirect home or stay on the landed tool.
+3. **Handing over bytes the extension already has, when there's no natural upload surface** — the file-injection bridge (base64 transfer + synthetic drop / `input.files`), needed only for the native-PDF-viewer button and convert-to-PDF capture cases (Phases 2–3). Not needed for the core launcher flow, since Stirling's own file picker handles manual uploads for free.
+
+Everything downstream of "the user is looking at stirling.com" — file intake, tool UI, processing — stays Stirling's responsibility. The extension does not reimplement any of it.
 
 ---
 
@@ -128,7 +101,7 @@ Don't redirect/click immediately — the anonymous sign-in is asynchronous. Dete
 Object.keys(localStorage).some(k => k.startsWith("sb-") && k.endsWith("-auth-token"))
 ```
 
-Verified against a live session: the actual key was `sb-auth-auth-token` (project ref `auth`) — the wildcard match is what makes this portable across environments/self-hosted instances with different Supabase project refs, rather than hardcoding the ref. The stored value is a JSON blob including `user.is_anonymous: true` (confirms it's the guest session, not a real account) and standard `access_token`/`refresh_token`/`expires_in` fields.
+Verified against a live session: the actual key was `sb-auth-auth-token` (project ref `auth`) — the wildcard match avoids hardcoding that ref, which is safer even for a single fixed target since the ref isn't guaranteed to stay constant across Stirling's own environments (prod/staging). The stored value is a JSON blob including `user.is_anonymous: true` (confirms it's the guest session, not a real account) and standard `access_token`/`refresh_token`/`expires_in` fields.
 
 Poll for this key (bounded, e.g. 150ms interval / 15s timeout) before doing the redirect-to-home or click-through-to-home step. If the timeout elapses, don't redirect — leave the user on the tool page rather than risking a redirect into a still-unauthenticated home route (which would show the Login screen again).
 
@@ -144,7 +117,7 @@ Poll for this key (bounded, e.g. 150ms interval / 15s timeout) before doing the 
 
 ### Phase 1 — MVP core loop
 1. Manifest V3 skeleton (`action` with no popup-blocking default, no icon required for internal testing)
-2. Background service worker: build target URL from a configurable base domain + tool slug + `bypassOnboarding=true`; open or reuse a tab (avoid duplicate-tab proliferation on repeated clicks)
+2. Background service worker: build target URL from the fixed `stirling.com` host + tool slug + `bypassOnboarding=true` (no domain configuration — see §1); open or reuse a tab (avoid duplicate-tab proliferation on repeated clicks)
 3. Content script: onboarding-bypass flag seeding at `document_start` (§4.2 step 2)
 4. Content script: auth-token detection (§4.3) → redirect-to-home-when-appropriate (§4.2 step 5, redirect variant)
 5. Popup UI: static config-driven list of tool shortcuts + one generic "Upload a PDF" entry, all routed through the same shared launcher logic
@@ -161,7 +134,7 @@ Poll for this key (bounded, e.g. 150ms interval / 15s timeout) before doing the 
 
 ### Phase 4 — Discoverability & trust
 12. Right-click context menu entry ("Open with Stirling") on PDF links / PDF pages
-13. Options page: configurable Stirling host (self-hosted support — required, not optional, given the MIT-licensed self-host use case), opt-in "always open PDFs directly in Stirling" toggle (the auto-redirect behavior explicitly kept opt-in per design principle §2.2)
+13. Options page: opt-in "always open PDFs directly in Stirling" toggle (the auto-redirect behavior explicitly kept opt-in per design principle §2.2) — no host/domain configuration needed
 14. Store-listing / first-run permissions explanation, since this extension reads tab URLs and injects scripts — important for both Chrome Web Store review and user trust as an unofficial extension
 15. Optional keyboard shortcut (`chrome.commands`)
 
@@ -171,10 +144,14 @@ Poll for this key (bounded, e.g. 150ms interval / 15s timeout) before doing the 
 
 ---
 
-## 6. Open risks / decisions still needed
+## 6. Open risks / decisions
 
+### Resolved
+- **No self-hosting.** The extension targets `stirling.com` only. No domain config, no options-page host picker, in any phase.
+- **Auto-redirect default.** OFF, opt-in only, for privacy/trust reasons (see design principle §2). Record here so it isn't re-litigated mid-implementation.
+- **Project/file structure.** Not decided here — follows the existing boilerplate. §3 describes responsibilities, not files; map those responsibilities onto the boilerplate's structure at implementation time rather than treating §3's grouping as prescriptive.
+
+### Still open
 1. **Maintenance risk against Stirling frontend changes.** Everything in §4 is derived from reading source, not a stable contract. Revisit this doc whenever Stirling ships a frontend update, before assuming the extension still works.
 2. **Chrome Web Store review posture.** An extension that reads tab URLs and can auto-forward PDF content to a third-party site (even opt-in) will draw scrutiny — plan the permissions story and listing copy early, not as an afterthought.
-3. **Self-host domain handling.** Decide early whether v1 ships hardcoded to `stirling.com` with self-host support deferred to Phase 4, or whether the options page needs to exist from Phase 1 — affects how much of the URL-building logic needs to be parameterized from day one (cheap to do now, costlier to retrofit).
-4. **Auto-redirect default.** Confirmed decision from spec discussion: default OFF, opt-in only, for privacy/trust reasons (see design principle §2.2). Record here so it isn't re-litigated mid-implementation.
-5. **File size limits on the injection bridge.** Base64-encoding bytes across `chrome.scripting.executeScript` args is fine for typical PDFs but will degrade for very large scans — not a blocker for v1, but worth a documented ceiling once Phase 2/3 are built.
+3. **File size limits on the injection bridge.** Base64-encoding bytes across `chrome.scripting.executeScript` args is fine for typical PDFs but will degrade for very large scans — not a blocker for v1, but worth a documented ceiling once Phase 2/3 are built.
